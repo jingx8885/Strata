@@ -1225,7 +1225,7 @@ void launch_merge_batch(const int32_t* steps, int64_t cap, const QsaShapes& s, c
 
 }  // namespace
 
-#if defined(STRATA_PHOTON) && !defined(__HIPCC__)
+#if defined(STRATA_PHOTON)
 #include "q4_photon.cuh"
 
 void q4_photon_configure(bool residual, float alpha, int topk) {
@@ -1249,6 +1249,10 @@ void q4_photon_register_pool(const int32_t* page_table, int n_kv_heads, int head
     b->host_v_f16 = host_v_f16;
     b->host_page_size = page_size;
 }
+void q4_photon_unregister_pool(const int32_t* page_table) {
+    if (!page_table) return;
+    q4_photon_reg().unregister(page_table);
+}
 void q4_photon_invalidate_pool(const int32_t* page_table, void* stream) {
     q4_photon_invalidate_page_table(page_table, stream);
 }
@@ -1261,6 +1265,7 @@ void q4_photon_configure(bool residual, float, int topk) {
     }
 }
 void q4_photon_register_pool(const int32_t*, int, int, const uint16_t*, const uint16_t*, int64_t) {}
+void q4_photon_unregister_pool(const int32_t*) {}
 void q4_photon_invalidate_pool(const int32_t*, void*) {}
 int q4_photon_topk_override() { return 0; }
 bool q4_photon_active() { return false; }
@@ -1293,6 +1298,7 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
 bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream) {
     if (n_q <= 0) return true;
+    if (q4_photon_active()) return false;
     if (n_q > kQsaAttnMaxSlots) return false;
     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps) {
         std::fprintf(stderr, "qsa_decode_attn_slots: unsupported geometry or missing buffers\n");
@@ -1424,7 +1430,7 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
     // The plain kernel is what qsa_decode_attn_batch runs unless one of its variants is on (lane-cell scoring, the
     // pre-sm_75 / gfx103x kernel, the gfx906 swizzle): there each row goes through that call, one launch per row.
     static const bool lane_cell_rows = [] { const char* v = std::getenv("STRATA_ATTN_LANECELL"); return v && v[0] == '1'; }();
-    bool per_row = lane_cell_rows;
+    bool per_row = lane_cell_rows || q4_photon_active();
     for (int64_t r = 0; !per_row && r < n_q; ++r) {
         if (!rows.p[r].page_table || attn_kv_mode(rows.p[r]) != kv_mode) per_row = true;
     }
@@ -1525,7 +1531,9 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
     else
         launch_pdl(STRATA_ATTN_CHUNK(0), grid, dim3(THREADS), 0, st, q, pools, ids, step, (int) s.n_head_kv,
                    (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, 0, 0);
-    launch_merge(attn_merge_v2(), part_acc, part_m, part_l, n_chunks, step, attn, 0, (unsigned) s.n_head, 1u, st);
+    if (!q4_photon_maybe_run_residual(q, pools, ids, step, cap, s, scratch, attn, 1, kv_mode, st)) {
+        launch_merge(attn_merge_v2(), part_acc, part_m, part_l, n_chunks, step, attn, 0, (unsigned) s.n_head, 1u, st);
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "qsa_decode_attn: %s\n", cudaGetErrorString(e));

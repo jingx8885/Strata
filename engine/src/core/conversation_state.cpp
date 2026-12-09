@@ -5,6 +5,9 @@
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/loop_adapter.hpp"
 #endif
+#if !defined(STRATA_GPU_METAL)
+#include "strata/kernels/qsa_decode_attn.hpp"
+#endif
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -480,6 +483,9 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
             const size_t row = c.ids.size() / strata::kernels::qsa_real_shapes().idx_block;
             if (!copy(st.idx_pooled + row * g.idx_key_dim, c.dead.data() + j * z.dead, z.dead, error)) return false;
         }
+#if !defined(STRATA_GPU_METAL)
+        strata::kernels::q4_photon_invalidate_pool(st.page_table, nullptr);
+#endif
     }
     const size_t tokens = c.ids.size();
     ss.ple_prev[0] = tokens >= 2 ? c.ids[tokens - 2] : -1;
@@ -512,6 +518,9 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
             const size_t row = ids.size() / strata::kernels::qsa_real_shapes().idx_block;
             if (!acopy(b.idx_pooled + row * g.idx_key_dim, a.idx_dead, zf.dead)) return false;
         }
+#if !defined(STRATA_GPU_METAL)
+        strata::kernels::q4_photon_invalidate_pool(b.page_table, nullptr);
+#endif
     }
     const size_t tokens = ids.size();
     to.ple_prev[0] = tokens >= 2 ? ids[tokens - 2] : -1;
@@ -929,6 +938,10 @@ ConversationSwap conversation_snapshot_swap(ConversationSwapPlan& plan, SavedCon
         }
         if (!conversation_checkpoint_restore(incoming.live, ss, g, error)) return ConversationSwap::transfer_failed;
         conversation_kv_swap_publish(plan, incoming, captured, g);
+#if !defined(STRATA_GPU_METAL)
+        for (size_t j = 0; j < owned_qsa(ss); ++j)
+            strata::kernels::q4_photon_invalidate_pool(owned(ss, j).page_table, nullptr);
+#endif
         outgoing = std::move(captured);
         return ConversationSwap::swapped;
     } catch (const std::bad_alloc&) {
@@ -945,9 +958,13 @@ ConversationRestore conversation_snapshot_restore(const SavedConversation& image
     if (!conversation_snapshot_validate(image, ss, g, draft, error)) return ConversationRestore::invalid;
     if (!sync(error)) return ConversationRestore::transfer_failed;
     const int64_t upto = (int64_t) image.live.ids.size();
-    for (size_t j = 0; j < owned_qsa(ss); ++j)
+    for (size_t j = 0; j < owned_qsa(ss); ++j) {
         if (!conversation_kv_restore(image.kv[j], owned(ss, j), g, upto, true, error))
             return ConversationRestore::transfer_failed;
+#if !defined(STRATA_GPU_METAL)
+        strata::kernels::q4_photon_invalidate_pool(owned(ss, j).page_table, nullptr);
+#endif
+    }
     if ((draft && !conversation_kv_restore(image.kv.back(), *draft, g, upto, false, error)) ||
         !conversation_checkpoint_restore(image.live, ss, g, error)) return ConversationRestore::transfer_failed;
     return ConversationRestore::restored;
@@ -1018,9 +1035,13 @@ ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation
         return ConversationRestore::invalid;
     }
     if (!sync(error)) return ConversationRestore::transfer_failed;
-    for (size_t j = 0; j < owned_qsa(ss); ++j)
+    for (size_t j = 0; j < owned_qsa(ss); ++j) {
         if (!conversation_kv_restore_prefix(image.kv[j], owned(ss, j), g, captured, upto, true, error))
             return ConversationRestore::transfer_failed;
+#if !defined(STRATA_GPU_METAL)
+        strata::kernels::q4_photon_invalidate_pool(owned(ss, j).page_table, nullptr);
+#endif
+    }
     if (draft && !conversation_kv_restore_prefix(image.kv.back(), *draft, g, captured, upto, false, error))
         return ConversationRestore::transfer_failed;
     return ConversationRestore::restored;

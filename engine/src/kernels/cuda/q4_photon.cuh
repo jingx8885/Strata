@@ -46,6 +46,7 @@ struct Q4PhotonBank {
     int32_t* top_blks = nullptr; // [Q4P_MAX_NQ, Q4P_MAX_BLKS] (PURE mode)
     int n_kv_heads = 0;
     int head_dim = 0;
+    int device = 0;
     // Optional host-mapped KV pointers for --kv-resident streaming mode
     const uint16_t* host_k_f16 = nullptr;
     const uint16_t* host_v_f16 = nullptr;
@@ -69,6 +70,7 @@ struct Q4PhotonRegistry {
         auto* b = new Q4PhotonBank();
         b->n_kv_heads = n_kv_heads;
         b->head_dim = head_dim;
+        (void) cudaGetDevice(&b->device);
         const size_t atom_elems = (size_t) Q4P_MAX_BLKS * n_kv_heads * Q4P_M * head_dim;
         const size_t lw_elems = (size_t) Q4P_MAX_BLKS * n_kv_heads * Q4P_M;
         const size_t acc_elems = (size_t) Q4P_MAX_NQ * n_kv_heads * Q4P_SPLITS * g_heads * head_dim;
@@ -87,11 +89,43 @@ struct Q4PhotonRegistry {
         return b;
     }
 
+    void unregister(const int32_t* key) {
+        Q4PhotonBank* b = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            auto it = banks.find(key);
+            if (it == banks.end()) return;
+            b = it->second;
+            banks.erase(it);
+        }
+        int prev = 0;
+        (void) cudaGetDevice(&prev);
+        if (prev != b->device) (void) cudaSetDevice(b->device);
+        if (b->ak) (void) cudaFree(b->ak);
+        if (b->av) (void) cudaFree(b->av);
+        if (b->alw) (void) cudaFree(b->alw);
+        if (b->d_built) (void) cudaFree(b->d_built);
+        if (b->atom_acc) (void) cudaFree(b->atom_acc);
+        if (b->atom_m) (void) cudaFree(b->atom_m);
+        if (b->atom_l) (void) cudaFree(b->atom_l);
+        if (b->blk_scores) (void) cudaFree(b->blk_scores);
+        if (b->top_blks) (void) cudaFree(b->top_blks);
+        if (prev != b->device) (void) cudaSetDevice(prev);
+        delete b;
+    }
+
     void invalidate(const int32_t* key, cudaStream_t st) {
         std::lock_guard<std::mutex> lk(mu);
         auto it = banks.find(key);
         if (it != banks.end() && it->second->d_built) {
-            cudaMemsetAsync(it->second->d_built, 0, sizeof(int32_t), st);
+            int prev = 0;
+            (void) cudaGetDevice(&prev);
+            if (prev != it->second->device) (void) cudaSetDevice(it->second->device);
+            if (st != nullptr && prev == it->second->device)
+                cudaMemsetAsync(it->second->d_built, 0, sizeof(int32_t), st);
+            else
+                cudaMemset(it->second->d_built, 0, sizeof(int32_t));
+            if (prev != it->second->device) (void) cudaSetDevice(prev);
         }
     }
 

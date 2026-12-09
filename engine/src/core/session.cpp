@@ -1,5 +1,8 @@
 // src/core/session.cpp - one token through all 48 layers.  See the header for why the graphs are per-layer.
 #include "strata/core/session.hpp"
+#if !defined(STRATA_GPU_METAL)
+#include "strata/kernels/qsa_decode_attn.hpp"
+#endif
 #include "strata/core/pin_budget.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/core/progress.hpp"
@@ -232,11 +235,15 @@ void session_release(SessionState& s) {
     s.gdn_defer_device = -1;
     s.gdn_defer_layers = 0;
     s.gdn_defer_state_stride = 0;
-    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) {
+#if !defined(STRATA_GPU_METAL)
+        strata::kernels::q4_photon_unregister_pool(s.qsa_states[s.qsa_ord0 + j].page_table);
+#endif
         if (s.qsa_states[j].owns_rope) {
             strata::kernels::rope_table_release(s.qsa_states[j].cos_tab);
             s.qsa_states[j].owns_rope = false;
         }
+    }
 }
 
 #if defined(STRATA_GPU_METAL)
@@ -299,7 +306,11 @@ void stage_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionS
     const strata::kernels::QsaShapes sh = qsa_shapes(g);
     for (int64_t j = 0; j < s.qsa_alloc; ++j) {
         QsaState& q = s.qsa_states[s.qsa_ord0 + j];
+#if defined(STRATA_GPU_METAL)
         qsa_step_fill(q.host_step, pos, sh);
+#else
+        strata::kernels::qsa_step_fill_decode(q.host_step, pos, sh);
+#endif
         for (int64_t h = 0; h < g.n_head; ++h) q.host_pos[h] = (int32_t) (pos_base + pos);
     }
 }

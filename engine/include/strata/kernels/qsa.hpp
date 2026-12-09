@@ -175,6 +175,13 @@ inline uint64_t qsa_step_bytes() { return sizeof(int32_t) * (uint64_t) kStepCoun
 /// arithmetic here rather than at the call site is the point of the buffer: `n_kv` and `width` are derived,
 /// and a caller computing them by hand is a caller who can compute them differently.
 void qsa_step_fill(int32_t* host_step, int64_t pos, const QsaShapes& s);
+#if defined(SYCL_LANGUAGE_VERSION) || defined(STRATA_GPU_METAL)
+inline void qsa_step_fill_decode(int32_t* host_step, int64_t pos, const QsaShapes& s) {
+    qsa_step_fill(host_step, pos, s);
+}
+#else
+void qsa_step_fill_decode(int32_t* host_step, int64_t pos, const QsaShapes& s);
+#endif
 
 
 /// One token's K and V into the paged FP16 cache, at logical cell `pos`.

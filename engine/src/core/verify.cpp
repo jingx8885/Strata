@@ -4591,11 +4591,16 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
             h_tree_parent_[t] = active_tree_->parent[t];
             h_tree_anc_[t] = active_tree_->anc_mask[t];
             int32_t* const st = h_step_ + t * kStepCount;
+            qsa_step_fill_decode(st, pos0, s);
             st[kStepPos] = (int32_t) (pos0 + t);
             st[kStepNKv] = (int32_t) pos0;
             st[kStepNBid] = (int32_t) (pos0 / s.idx_block);
-            const int64_t wh = std::min<int64_t>(qsa_selection_width(pos0, s),
-                                                 cap_ - (int64_t) (active_tree_->depth[t] + 1));
+            int64_t base_w = qsa_selection_width(pos0, s);
+            if (const int tk = strata::kernels::q4_photon_topk_override(); tk > 0) {
+                const int64_t w_ov = (int64_t) tk + s.idx_block - 1;
+                if (w_ov < base_w) base_w = w_ov;
+            }
+            const int64_t wh = std::min<int64_t>(base_w, cap_ - (int64_t) (active_tree_->depth[t] + 1));
             st[kStepWidth] = (int32_t) std::max<int64_t>(0, wh);
             const int32_t pos_t = (int32_t) (pos0 + active_tree_->depth[t]);
             for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = pos_t;
@@ -4605,7 +4610,7 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
     } else {
         for (int t = 0; t < T; ++t) {
             h_tok_[t] = tokens[t];
-            qsa_step_fill(h_step_ + t * kStepCount, pos0 + t, s);
+            qsa_step_fill_decode(h_step_ + t * kStepCount, pos0 + t, s);
             const int32_t pos_t = (int32_t) (pos0 + t);
             for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = pos_t;
             for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = pos_t;
@@ -6747,7 +6752,7 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
     const QsaShapes s = shapes_of(g);
     for (int t = 0; t < S; ++t) {
         h_tok_[t] = tokens[t];
-        qsa_step_fill(h_step_ + t * kStepCount, pos[t], s);
+        qsa_step_fill_decode(h_step_ + t * kStepCount, pos[t], s);
         for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = (int32_t) pos[t];
         int32_t* pk = h_pos_ + (size_t) max_t_ * g.n_head;
         int32_t* pi = pk + (size_t) max_t_ * g.n_head_kv;
